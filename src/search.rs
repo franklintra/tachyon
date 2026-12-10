@@ -1381,6 +1381,25 @@ fn run(
         for (k, (q, digits)) in nums.iter().enumerate() {
             let digits = *digits;
             let typing = !last_text && k == nums.len() - 1;
+            if digits == 0 {
+                // a UK postcode (`text::parse` gives it no leading digits): a full one names a few dozen houses,
+                // and its district (`EC3R` of `EC3R 7LP`) a few streets, so an entry in another district is
+                // a street of the same name elsewhere ("London Street" W2 for EC3R), however well its house
+                // number matches. Many UK entries carry no postcode: they neither gain nor lose. A house number
+                // is never read from it.
+                if postcode.is_empty() {
+                } else if postcode == q.as_str() {
+                    score += 1.5;
+                } else if postcode.len() > 3
+                    && q.len() > 3
+                    && postcode.get(..postcode.len() - 3).is_some_and(|d| Some(d) == q.get(..q.len() - 3))
+                {
+                    score += 0.6;
+                } else {
+                    score -= 1.5;
+                }
+                continue;
+            }
             if !postcode.is_empty() && postcode == q.as_str() {
                 score += 0.3;
                 continue;

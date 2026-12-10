@@ -999,12 +999,25 @@ pub fn read(
                             bb = [bb[0].min(p.0), bb[1].min(p.1), bb[2].max(p.0), bb[3].max(p.1)];
                         }
                         // a street's point is a node on it, a building's the middle of its box (widen to i64 to avoid i32 overflow near +/-180 deg)
-                        let (x, y) = if tag(tags, "highway").is_empty() {
+                        let is_highway = !tag(tags, "highway").is_empty();
+                        let (x, y) = if !is_highway {
                             (((bb[0] as i64 + bb[2] as i64) / 2) as i32, ((bb[1] as i64 + bb[3] as i64) / 2) as i32)
                         } else {
                             pts[pts.len() / 2]
                         };
-                        out.extend(to_place(cc, tags, b'W', id, x, y, Some(bb), areas, langs));
+                        if let Some(mut pl) = to_place(cc, tags, b'W', id, x, y, Some(bb), areas, langs) {
+                            if pl.kind == Kind::Street && pts.len() >= 2 {
+                                let mut line: Vec<(i32, i32)> = pts
+                                    .iter()
+                                    .map(|&(px, py)| ((px as f64 / 100.0).round() as i32, (py as f64 / 100.0).round() as i32))
+                                    .collect();
+                                line.dedup();
+                                if line.len() >= 2 {
+                                    pl.lines.push(line);
+                                }
+                            }
+                            out.push(pl);
+                        }
                     });
                     send(w0 + i, out);
                 },

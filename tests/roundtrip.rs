@@ -49,7 +49,7 @@ fn world(name: &str) -> World {
 }
 
 fn first(w: &World, q: &str, at: Option<(f64, f64)>) -> String {
-    let p = Query { q: q.into(), lon: at.map(|a| a.0), lat: at.map(|a| a.1), limit: 5, bbox: None, typos: true, zoom: None };
+    let p = Query { q: q.into(), lon: at.map(|a| a.0), lat: at.map(|a| a.1), limit: 5, bbox: None, typos: true, zoom: None, filter: None };
     let hits = w.search(&p);
     let json: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "")).unwrap();
     let p = &json["features"][0]["properties"];
@@ -167,7 +167,7 @@ fn writes_the_same_json_as_the_tree_did() {
     let w = world("json");
     for q in ["Wien", "Mariahilfer Straße 120", "Mariahilfer Straße 14", "Apotheke", "Αθήνα", "東京タワー", "Graz", "Thaliastraße 3"] {
         for at in [WIEN, None] {
-            let p = Query { q: q.into(), lon: at.map(|a| a.0), lat: at.map(|a| a.1), limit: 10, bbox: None, typos: true, zoom: None };
+            let p = Query { q: q.into(), lon: at.map(|a| a.0), lat: at.map(|a| a.1), limit: 10, bbox: None, typos: true, zoom: None, filter: None };
             let hits = w.search(&p);
             for lang in ["", "en", "de"] {
                 assert_eq!(w.photon_json(&hits, lang), w.photon_json_tree(&hits, lang), "{q} {lang}");
@@ -184,7 +184,7 @@ fn writes_the_same_json_as_the_tree_did() {
 fn multilang_locality_filter_and_reverse_street_lines() {
     let w = world("v3");
     // translated names: fr and it
-    let p = Query { q: "Wien".into(), lon: WIEN.map(|a| a.0), lat: WIEN.map(|a| a.1), limit: 3, bbox: None, typos: true, zoom: None };
+    let p = Query { q: "Wien".into(), lon: WIEN.map(|a| a.0), lat: WIEN.map(|a| a.1), limit: 3, bbox: None, typos: true, zoom: None, filter: None };
     let hits = w.search(&p);
     let fr: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "fr")).unwrap();
     assert_eq!(fr["features"][0]["properties"]["name"], "Vienne");
@@ -195,7 +195,7 @@ fn multilang_locality_filter_and_reverse_street_lines() {
     assert_eq!(first(&w, "Mariahilfer Straße, Laimgrube", None), "Mariahilfer Straße Wien");
     // >32 numbers in query does not panic
     let many_nums = (1..=40).map(|n| n.to_string()).collect::<Vec<_>>().join(" ");
-    let q = Query { q: format!("Mariahilfer Straße {many_nums}"), lon: None, lat: None, limit: 5, bbox: None, typos: true, zoom: None };
+    let q = Query { q: format!("Mariahilfer Straße {many_nums}"), lon: None, lat: None, limit: 5, bbox: None, typos: true, zoom: None, filter: None };
     let _ = w.search(&q);
     // highway:!footway filter semantics
     let f = tachyon::world::Filter::parse(&["highway:!footway"], &[]);
@@ -326,7 +326,7 @@ fn translated_place_ranking_and_localized_admin_fields() {
     let w = World::open(&dir).unwrap();
     // Issue #10 part 1: major European cities beat smaller US namesakes when queried by English/German name
     let top_en = |q: &str| {
-        let p = Query { q: q.into(), lon: None, lat: None, limit: 5, bbox: None, typos: true, zoom: None };
+        let p = Query { q: q.into(), lon: None, lat: None, limit: 5, bbox: None, typos: true, zoom: None, filter: None };
         let hits = w.search(&p);
         assert_eq!(w.photon_json(&hits, "en"), w.photon_json_tree(&hits, "en"));
         assert_eq!(w.photon_json(&hits, "de"), w.photon_json_tree(&hits, "de"));
@@ -344,7 +344,7 @@ fn translated_place_ranking_and_localized_admin_fields() {
     let ermou = top_en("Ermou Athens");
     assert_eq!(ermou["city"], "Athens");
     assert_eq!(ermou["state"], "Attica");
-    let p = Query { q: "Athen".into(), lon: None, lat: None, limit: 3, bbox: None, typos: true, zoom: None };
+    let p = Query { q: "Athen".into(), lon: None, lat: None, limit: 3, bbox: None, typos: true, zoom: None, filter: None };
     let hits = w.search(&p);
     let de: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "de")).unwrap();
     assert_eq!(de["features"][0]["properties"]["name"], "Athen");
@@ -376,7 +376,7 @@ fn translated_place_ranking_and_localized_admin_fields() {
     let de_path = dir.join("de-consensus.idx");
     de_b.finish(&de_path, "test").unwrap();
     let w_de = World::open(&de_path).unwrap();
-    let hits = w_de.search(&Query { q: "Testweg 1 Ismaning".into(), lon: None, lat: None, limit: 1, bbox: None, typos: true, zoom: None });
+    let hits = w_de.search(&Query { q: "Testweg 1 Ismaning".into(), lon: None, lat: None, limit: 1, bbox: None, typos: true, zoom: None, filter: None });
     let j_de: serde_json::Value = serde_json::from_str(&w_de.photon_json(&hits, "de")).unwrap();
     let j_en: serde_json::Value = serde_json::from_str(&w_de.photon_json(&hits, "en")).unwrap();
     assert_eq!(j_de["features"][0]["properties"]["city"], "Ismaning");
@@ -460,7 +460,7 @@ fn house_preserves_postcode_when_street_spans_postcodes() {
     b.finish(&dir.join("ch.idx"), "test").unwrap();
     let w = World::open(&dir).unwrap();
     let top_pc = |q: &str| -> (String, String) {
-        let p = Query { q: q.into(), lon: None, lat: None, limit: 3, bbox: None, typos: true, zoom: None };
+        let p = Query { q: q.into(), lon: None, lat: None, limit: 3, bbox: None, typos: true, zoom: None, filter: None };
         let hits = w.search(&p);
         let j: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "de")).unwrap();
         let props = &j["features"][0]["properties"];
@@ -521,6 +521,7 @@ fn multi_shard_typo_lookup_without_map_position() {
         bbox: None,
         typos: true,
         zoom: None,
+        filter: None,
     });
     assert_eq!(hits_exact.len(), 1);
     assert_eq!(asked_exact.len(), 1);
@@ -536,6 +537,7 @@ fn multi_shard_typo_lookup_without_map_position() {
             bbox,
             typos: true,
             zoom: None,
+            filter: None,
         });
         assert!(!hits.is_empty(), "expected typo hit for bbox={bbox:?}");
         let j: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "fr")).unwrap();
@@ -914,6 +916,62 @@ fn bbox_only_finds_common_street_without_center() {
     let j: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "de")).unwrap();
     assert_eq!(j["features"][0]["properties"]["osm_id"], 902308771);
     assert_eq!(j["features"][0]["properties"]["city"], "Aegerten");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn in_search_filter_finds_lower_importance_pois_under_common_word() {
+    // When a common word ("Wien") has hundreds of higher-importance entries, in-search filtering
+    // must still find lower-importance matching POIs (e.g. osm_tag=amenity:cafe) instead of
+    // truncating after taking top unfiltered hits.
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-in-search-filter", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut b = Builder::new("at", text::country_langs("at"));
+    for i in 0..300u32 {
+        b.add(&tachyon::build::Place {
+            kind: tachyon::build::Kind::Poi,
+            key: "railway".into(),
+            value: "station".into(),
+            names: vec![format!("Wien Station {i}")],
+            city: "Wien".into(),
+            cc: "at".into(),
+            lon: 16.37 + (i % 20) as f64 * 0.001,
+            lat: 48.20 + (i / 20) as f64 * 0.001,
+            importance: 0.5,
+            osm_type: b'N',
+            osm_id: 1000 + i as u64,
+            atype: "house".into(),
+            ..Default::default()
+        });
+    }
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Poi,
+        key: "amenity".into(),
+        value: "cafe".into(),
+        names: vec!["Cafe Wien".into()],
+        city: "Wien".into(),
+        cc: "at".into(),
+        lon: 16.3738,
+        lat: 48.2082,
+        importance: 0.05,
+        osm_type: b'N',
+        osm_id: 99999,
+        atype: "house".into(),
+        ..Default::default()
+    });
+    b.finish(&dir.join("at.idx"), "test").unwrap();
+
+    let w = World::open(&dir).unwrap();
+    let flt = std::sync::Arc::new(tachyon::world::Filter::parse(&["amenity:cafe"], &[]));
+    let hits = w.search(&Query { q: "Wien".into(), limit: 10, typos: true, filter: Some(flt.clone()), ..Default::default() });
+    assert_eq!(hits.len(), 1);
+    assert!(w.keeps(&flt, &hits[0]));
+    assert_eq!(w.photon_json(&hits, "de"), w.photon_json_tree(&hits, "de"));
+    let j: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "de")).unwrap();
+    assert_eq!(j["features"][0]["properties"]["name"], "Cafe Wien");
+    assert_eq!(j["features"][0]["properties"]["osm_value"], "cafe");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -11,11 +11,12 @@
 //! word numbers alone, never by its text; entries are numbered by rank, so a word too common to gather in full
 //! gives its most important entries first, and the entries around the map's centre cell by cell.
 use crate::build::norm_num;
-use crate::format::{Shard, CELL, NONE, PFX_MIN_WORDS, UNIT};
+use crate::format::{Shard, ATYPE, CELL, NONE, PFX_MIN_WORDS, UNIT};
 use crate::memo::{Key, Memo};
 use crate::scan;
 use crate::stage::{self, Stage};
 use crate::text;
+use crate::world::{ent_atype, Filter};
 use std::cell::RefCell;
 use std::sync::Arc;
 
@@ -51,6 +52,8 @@ pub struct Query {
     pub typos: bool,
     /// the map's zoom (as Photon's `zoom`): how far the view around `lon`, `lat` reaches
     pub zoom: Option<f64>,
+    /// optional Photon `osm_tag` / `layer` / `country` filter applied inside search scoring
+    pub filter: Option<Arc<Filter>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -176,6 +179,7 @@ struct Scratch {
     near: Vec<u32>,
     hits: Vec<(Hit, u32)>,
     postcodes: PostcodeMap,
+    class_ok: Vec<u8>,
 }
 impl Scratch {
     fn new() -> Scratch {
@@ -186,6 +190,7 @@ impl Scratch {
             near: Vec::with_capacity(512),
             hits: Vec::with_capacity(256),
             postcodes: Default::default(),
+            class_ok: Vec::new(),
         }
     }
 }
@@ -734,6 +739,30 @@ fn run(
     sc: &mut Scratch,
     memo: Option<&Memo>,
 ) -> (Vec<Hit>, bool) {
+    let flt = p.filter.as_deref().filter(|f| !f.is_empty());
+    if let Some(want_cc) = flt.and_then(|f| f.country.as_deref()) {
+        if !s.meta.cc.is_empty() && s.meta.cc != "world" && !want_cc.eq_ignore_ascii_case(&s.meta.cc) {
+            return (Vec::new(), false);
+        }
+    }
+    let has_filter = flt.is_some();
+    let allow_houses = flt.is_none_or(Filter::allows_house_number);
+    let has_tag_filter = flt.is_some_and(|f| !f.include.is_empty() || !f.exclude.is_empty());
+    let allow_atype = match flt.filter(|f| !f.layers.is_empty()) {
+        None => [true; 9],
+        Some(f) => {
+            let mut at = [false; 9];
+            for (idx, name) in ATYPE.iter().enumerate() {
+                at[idx] = f.layers.iter().any(|l| l == name);
+            }
+            at
+        }
+    };
+    let class_ok = &mut sc.class_ok;
+    if has_tag_filter {
+        class_ok.clear();
+        class_ok.resize(s.n_classes(), 0);
+    }
     let m = &mut sc.marks;
     let set = &mut sc.set;
     let cands = &mut sc.cands;
@@ -965,21 +994,28 @@ fn run(
         }
     } else {
         // one common word: its most important entries, and its entries inside the bounding box or around the map centre
+        // When a Photon filter (osm_tag/layer) is active, scan deeper per word so lower-importance matching
+        // POIs (e.g. `q=Wien&osm_tag=amenity:cafe`) are not crowded out by the top 40 unfiltered entries.
         let i = 0;
+        let per_word = if has_filter { 2000 } else { 40 };
+        let cands_cap = if has_filter { MAX_CANDIDATES } else { 4000 };
         for &(id, _) in exp[i].ids.iter().take(3000) {
-            cands.extend(s.postings(id).take(40));
-            if cands.len() >= 4000 {
+            cands.extend(s.postings(id).take(per_word));
+            if cands.len() >= cands_cap {
                 break;
             }
         }
         let (lo, hi) = exp[i].range;
-        if hi > lo {
-            let top = if (hi - lo) as usize > PFX_MIN_WORDS { s.prefix_top(words[i]) } else { None };
+        if hi > lo && cands.len() < cands_cap {
+            let top = if !has_filter && (hi - lo) as usize > PFX_MIN_WORDS { s.prefix_top(words[i]) } else { None };
             match top {
                 Some(top) => cands.extend_from_slice(top),
                 None => {
                     for id in (lo..hi).take(3000) {
-                        cands.extend(s.postings(id).take(40));
+                        cands.extend(s.postings(id).take(per_word));
+                        if cands.len() >= cands_cap {
+                            break;
+                        }
                     }
                 }
             }
@@ -1015,6 +1051,8 @@ fn run(
     let mut full = false;
     let mut toks = [0u32; 96];
     let mut buf = String::new();
+    let (mut kbuf, mut vbuf) = (String::new(), String::new());
+    let strs = s.strs();
     let block = s.meta.cc == "jp";
     let mut dup_mask = 0u32;
     for i in 0..nt.min(32) {
@@ -1029,6 +1067,46 @@ fn run(
     let mut cls_cache: (u32, [f32; MAX_WORDS], u32, bool) = (NONE, [0.0; MAX_WORDS], 0, false);
     for &id in cands.iter() {
         let (e, n) = s.ent_tokens(id, &mut toks, &mut cursor);
+        // Apply Photon filter before token/adm/house scoring so excluded layers and tags never crowd out
+        // matching hits or waste scoring work.
+        let (mut entry_ok, mut cc_ok) = (true, true);
+        if let Some(flt) = flt {
+            entry_ok = allow_atype[ent_atype(&e)];
+            if let Some(want_cc) = flt.country.as_deref() {
+                let cc = if e.adm != NONE {
+                    let cc_id = s.adm(e.adm).cc;
+                    if cc_id != NONE { strs.get(cc_id, &mut buf) } else { "" }
+                } else {
+                    s.meta.cc.as_str()
+                };
+                cc_ok = want_cc.eq_ignore_ascii_case(cc);
+                if !cc_ok {
+                    continue;
+                }
+            }
+            if entry_ok && has_tag_filter {
+                let cid = e.class as usize;
+                let mut cached = class_ok.get(cid).copied().unwrap_or(0);
+                if cached == 0 {
+                    let class = s.class(e.class);
+                    let k = strs.get(class.key, &mut kbuf);
+                    let v = strs.get(class.value, &mut vbuf);
+                    let is = |p: &(Option<String>, Option<String>)| {
+                        p.0.as_deref().is_none_or(|x| x == k) && p.1.as_deref().is_none_or(|x| x == v)
+                    };
+                    let ok = (flt.include.is_empty() || flt.include.iter().any(is)) && !flt.exclude.iter().any(is);
+                    cached = if ok { 2 } else { 1 };
+                    if let Some(slot) = class_ok.get_mut(cid) {
+                        *slot = cached;
+                    }
+                }
+                entry_ok = cached == 2;
+            }
+            let can_house = allow_houses && e.nnum > 0 && !nums.is_empty();
+            if !entry_ok && !can_house {
+                continue;
+            }
+        }
         if let Some(b) = p.bbox {
             if e.nnum == 0 {
                 let (x, y) = (e.lon(), e.lat());
@@ -1364,6 +1442,12 @@ fn run(
         if let Some(b) = p.bbox {
             let (fx, fy) = (hx as f64 / UNIT, hy as f64 / UNIT);
             if fx < b[0] || fx > b[2] || fy < b[1] || fy > b[3] {
+                continue;
+            }
+        }
+        if has_filter {
+            let kept = if num != NONE { allow_houses && cc_ok } else { entry_ok };
+            if !kept {
                 continue;
             }
         }

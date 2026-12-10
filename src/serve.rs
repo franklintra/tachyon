@@ -283,6 +283,9 @@ fn bad_params<'a>(get: &impl Fn(&str) -> Option<&'a str>) -> Option<&'static str
         {
             return Some("bbox coordinates out of range");
         }
+        if vals[0] > vals[2] || vals[1] > vals[3] {
+            return Some("bbox must have west <= east and south <= north");
+        }
     }
     if let Some(l) = get("lang") {
         if !matches!(l, "" | "default" | "local" | "en" | "de" | "fr" | "it") {
@@ -430,9 +433,9 @@ fn handle(sh: &Shared, target: &str) -> Answer {
             } else {
                 get("q").unwrap_or("").chars().take(200).collect()
             };
-            let f = |k: &str| get(k).and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite());
+            let f = |k: &str| get(k).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite());
             let bbox = get("bbox")
-                .map(|b| b.split(',').filter_map(|v| v.parse::<f64>().ok()).collect::<Vec<_>>())
+                .map(|b| b.split(',').filter_map(|v| v.trim().parse::<f64>().ok().filter(|x| x.is_finite())).collect::<Vec<_>>())
                 .filter(|v| v.len() == 4)
                 .map(|v| [v[0], v[1], v[2], v[3]]);
             if q.trim().is_empty() {
@@ -446,9 +449,10 @@ fn handle(sh: &Shared, target: &str) -> Answer {
             }
             let limit = get("limit").and_then(|v| v.parse().ok()).unwrap_or(10).clamp(1, 50);
             let zoom = f("zoom").map(|z| z.clamp(0.0, 22.0));
-            // (with a filter, more answers are looked at, then filtered)
-            let ask = if filter.is_empty() { limit } else { 250 };
-            let p = Query { q, lon: f("lon"), lat: f("lat"), limit: ask, bbox, typos: true, zoom };
+            let active_filter = (!filter.is_empty()).then(|| Arc::new(filter));
+            // Filter runs inside search::run, so we only need a modest buffer for cross-shard dedup.
+            let ask = if active_filter.is_some() { (limit * 2).max(20) } else { limit };
+            let p = Query { q, lon: f("lon"), lat: f("lat"), limit: ask, bbox, typos: true, zoom, filter: active_filter.clone() };
             let lang = get("lang").unwrap_or("").to_string();
             stage::add(Stage::Parse, t_parse);
             let w = sh.current.read().unwrap_or_else(|e| e.into_inner()).clone();
@@ -480,8 +484,8 @@ fn handle(sh: &Shared, target: &str) -> Answer {
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let t_search = Instant::now();
                 let (mut hits, asked) = w.search_traced(&p);
-                if !filter.is_empty() {
-                    hits.retain(|h| w.keeps(&filter, h));
+                if let Some(flt) = active_filter.as_deref() {
+                    hits.retain(|h| w.keeps(flt, h));
                     hits.truncate(limit);
                 }
                 stage::add(Stage::Search, t_search);
@@ -1182,6 +1186,9 @@ mod tests {
             bad_params(&get).is_some()
         };
         assert!(!check("q=wien&lat=48.2&lon=16.3&lang=de&bbox=16,48,17,49&geometry=false"));
+        assert!(!check("q=wien&bbox=16, 48, 17, 49"));
+        assert!(check("q=wien&bbox=17,48,16,49"));
+        assert!(check("q=wien&bbox=16,49,17,48"));
         assert!(check("q=wien&lat=abc&lon=16"));
         assert!(check("q=wien&lat=48"));
         assert!(check("q=wien&bbox=1,2,3"));

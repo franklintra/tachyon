@@ -9,9 +9,38 @@ use crate::format::{Shard, ATYPE, CELL, NONE, UNIT};
 use crate::memo::Memo;
 use crate::search::{self, Hit, Query};
 use crate::stage::{self, Stage};
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
+
+struct RevScratch {
+    found: Vec<(f64, f64, Hit)>,
+    seen: HashSet<(u16, u32)>,
+    pts: Vec<(i32, i32)>,
+    class_ok: Vec<u8>,
+    kbuf: String,
+    vbuf: String,
+    ccbuf: String,
+}
+impl RevScratch {
+    fn new() -> Self {
+        Self {
+            found: Vec::with_capacity(256),
+            seen: HashSet::with_capacity(1024),
+            pts: Vec::with_capacity(64),
+            class_ok: Vec::new(),
+            kbuf: String::with_capacity(32),
+            vbuf: String::with_capacity(32),
+            ccbuf: String::with_capacity(8),
+        }
+    }
+}
+thread_local! {
+    static REV_SCRATCH: RefCell<RevScratch> = RefCell::new(RevScratch::new());
+}
 
 /// Shards asked first besides the one under the centre: those within half the view.
 const STAGE1_NEAR: usize = 2;
@@ -633,10 +662,6 @@ impl World {
             }
         };
         let max_d = radius_km * 1000.0;
-        let mut found: Vec<(f64, f64, Hit)> = Vec::new();
-        let mut seen_ent: std::collections::HashSet<(u16, u32)> = std::collections::HashSet::new();
-        let mut pts: Vec<(i32, i32)> = Vec::new();
-        let (mut kbuf, mut vbuf) = (String::new(), String::new());
         let cos_lat = lat.to_radians().cos().max(0.05);
         let seg_dist = |ax: f64, ay: f64, bx: f64, by: f64| -> (f64, i32, i32) {
             let kx = 111_320.0 * cos_lat;
@@ -652,227 +677,180 @@ impl World {
         let rings_x = ((radius_km / (1.113 * cos_lat)).ceil() as i32).clamp(0, 12);
         let rings_y = ((radius_km / 1.105).ceil() as i32).clamp(0, 6);
         let rings = rings_x.max(rings_y);
-        'shards: for (i, s) in self.shards.iter().enumerate() {
-            if Some(i) == self.world || !(-1..=1).any(|dx| (-1..=1).any(|dy| s.covers(lon + dx as f64 * 0.1, lat + dy as f64 * 0.1))) {
-                continue;
+        REV_SCRATCH.with(|cell| {
+            let sc = &mut *cell.borrow_mut();
+            sc.found.clear();
+            if sc.seen.capacity() > 65_536 {
+                sc.seen = HashSet::with_capacity(1024);
+            } else {
+                sc.seen.clear();
             }
-            if let Some(want_cc) = f.and_then(|f| f.country.as_deref()) {
-                if !s.meta.cc.is_empty() && !want_cc.eq_ignore_ascii_case(&s.meta.cc) {
+            let found = &mut sc.found;
+            let seen_ent = &mut sc.seen;
+            let pts = &mut sc.pts;
+            let class_ok = &mut sc.class_ok;
+            let kbuf = &mut sc.kbuf;
+            let vbuf = &mut sc.vbuf;
+            let ccbuf = &mut sc.ccbuf;
+            'shards: for (i, s) in self.shards.iter().enumerate() {
+                if Some(i) == self.world || !(-1..=1).any(|dx| (-1..=1).any(|dy| s.covers(lon + dx as f64 * 0.1, lat + dy as f64 * 0.1))) {
                     continue;
                 }
-            }
-            // Lazy per-class cache (0=unknown, 1=rejected, 2=accepted) so osm_tag filters decompress each
-            // distinct class at most once per shard instead of once per visited entry.
-            let mut class_ok: Vec<u8> = if has_tag_filter { vec![0u8; s.n_classes()] } else { Vec::new() };
-            let strs = s.strs();
-            for r in 0..=rings {
-                for dx in -r..=r {
-                    if dx.abs() > rings_x {
+                if let Some(want_cc) = f.and_then(|f| f.country.as_deref()) {
+                    if !s.meta.cc.is_empty() && !want_cc.eq_ignore_ascii_case(&s.meta.cc) {
                         continue;
                     }
-                    for dy in -r..=r {
-                        if dy.abs() > rings_y || (dx.abs() != r && dy.abs() != r) {
+                }
+                // Lazy per-class cache (0=unknown, 1=rejected, 2=accepted) reused via thread-local scratch.
+                if has_tag_filter {
+                    class_ok.clear();
+                    class_ok.resize(s.n_classes(), 0);
+                }
+                let strs = s.strs();
+                for r in 0..=rings {
+                    for dx in -r..=r {
+                        if dx.abs() > rings_x {
                             continue;
                         }
-                        if seen_ent.len() >= MAX_REVERSE_VISITED {
-                            break 'shards;
-                        }
-                        s.cell(cx + dx, cy + dy, |id| {
+                        for dy in -r..=r {
+                            if dy.abs() > rings_y || (dx.abs() != r && dy.abs() != r) {
+                                continue;
+                            }
                             if seen_ent.len() >= MAX_REVERSE_VISITED {
-                                return;
+                                break 'shards;
                             }
-                            if !seen_ent.insert((i as u16, id)) {
-                                return;
-                            }
-                            let e = s.ent(id);
-                            let mut entry_ok = allow_atype[ent_atype(&e)];
-                            let mut cc_ok: Option<bool> = None;
-                            if let Some(want_cc) = f.and_then(|f| f.country.as_deref()) {
-                                if entry_ok || (allow_houses && e.nnum > 0) {
-                                    let cc = if e.adm != NONE { s.str(s.adm(e.adm).cc).unwrap_or_default() } else { s.meta.cc.clone() };
-                                    let ok = want_cc.eq_ignore_ascii_case(&cc);
-                                    cc_ok = Some(ok);
-                                    if !ok {
-                                        entry_ok = false;
-                                    }
+                            s.cell(cx + dx, cy + dy, |id| {
+                                if seen_ent.len() >= MAX_REVERSE_VISITED {
+                                    return;
                                 }
-                            }
-                            if entry_ok && has_tag_filter {
-                                let cid = e.class as usize;
-                                let mut cached = class_ok.get(cid).copied().unwrap_or(0);
-                                if cached == 0 {
-                                    let flt = f.unwrap();
-                                    let class = s.class(e.class);
-                                    let k = strs.get(class.key, &mut kbuf);
-                                    let v = strs.get(class.value, &mut vbuf);
-                                    let is = |p: &(Option<String>, Option<String>)| {
-                                        p.0.as_deref().is_none_or(|x| x == k) && p.1.as_deref().is_none_or(|x| x == v)
-                                    };
-                                    let ok = (flt.include.is_empty() || flt.include.iter().any(is)) && !flt.exclude.iter().any(is);
-                                    cached = if ok { 2 } else { 1 };
-                                    if let Some(slot) = class_ok.get_mut(cid) {
-                                        *slot = cached;
-                                    }
+                                if !seen_ent.insert((i as u16, id)) {
+                                    return;
                                 }
-                                entry_ok = cached == 2;
-                            }
-                            let want_nums = allow_houses && e.nnum > 0 && cc_ok.unwrap_or(true);
-                            if !entry_ok && !want_nums {
-                                return;
-                            }
-                            let (mut m, mut hx, mut hy) = (search::metres(lon, lat, e.lon(), e.lat()), e.x, e.y);
-                            if e.kind == 1 {
-                                s.geom(id, e.x, e.y, &mut pts, |line| {
-                                    for seg in line.windows(2) {
-                                        let (d, sx, sy) = seg_dist(
-                                            seg[0].0 as f64 / UNIT,
-                                            seg[0].1 as f64 / UNIT,
-                                            seg[1].0 as f64 / UNIT,
-                                            seg[1].1 as f64 / UNIT,
-                                        );
-                                        if d < m {
-                                            (m, hx, hy) = (d, sx, sy);
+                                let e = s.ent(id);
+                                let mut entry_ok = allow_atype[ent_atype(&e)];
+                                let mut cc_ok: Option<bool> = None;
+                                if let Some(want_cc) = f.and_then(|f| f.country.as_deref()) {
+                                    if entry_ok || (allow_houses && e.nnum > 0) {
+                                        let cc = if e.adm != NONE {
+                                            let cid = s.adm(e.adm).cc;
+                                            if cid != NONE { strs.get(cid, ccbuf) } else { "" }
+                                        } else {
+                                            s.meta.cc.as_str()
+                                        };
+                                        let ok = want_cc.eq_ignore_ascii_case(cc);
+                                        cc_ok = Some(ok);
+                                        if !ok {
+                                            entry_ok = false;
                                         }
                                     }
-                                });
-                            }
-                            if entry_ok && m <= max_d {
-                                let rank = if e.kind == 1 { m + STREET_BIAS_M } else { m };
-                                found.push((rank, m, Hit { shard: i as u16, ent: id, num: NONE, score: 0.0, x: hx, y: hy }));
-                            }
-                            // a street's houses lie around its line or point; keep up to `limit` (capped at 5)
-                            // nearest houses on the street so top-N reverse answers do not drop adjacent houses
-                            if want_nums && m < 3000.0 {
-                                let keep = limit.clamp(1, 5);
-                                let mut top = [(f64::INFINITY, 0u32, 0i32, 0i32); 5];
-                                let mut ntop = 0usize;
-                                s.nums(&e, |k, n| {
-                                    let d = search::metres(lon, lat, n.x as f64 / UNIT, n.y as f64 / UNIT);
-                                    if d <= max_d && (ntop < keep || d < top[ntop - 1].0) {
-                                        let mut pos = ntop.min(keep - 1);
-                                        if ntop < keep {
-                                            ntop += 1;
-                                        }
-                                        while pos > 0 && d < top[pos - 1].0 {
-                                            top[pos] = top[pos - 1];
-                                            pos -= 1;
-                                        }
-                                        top[pos] = (d, k, n.x, n.y);
-                                    }
-                                    true
-                                });
-                                for &(d, k, x, y) in &top[..ntop] {
-                                    found.push((d, d, Hit { shard: i as u16, ent: id, num: k, score: 0.0, x, y }));
                                 }
-                            }
-                        });
+                                if entry_ok && has_tag_filter {
+                                    let cid = e.class as usize;
+                                    let mut cached = class_ok.get(cid).copied().unwrap_or(0);
+                                    if cached == 0 {
+                                        let flt = f.unwrap();
+                                        let class = s.class(e.class);
+                                        let k = strs.get(class.key, kbuf);
+                                        let v = strs.get(class.value, vbuf);
+                                        let is = |p: &(Option<String>, Option<String>)| {
+                                            p.0.as_deref().is_none_or(|x| x == k) && p.1.as_deref().is_none_or(|x| x == v)
+                                        };
+                                        let ok = (flt.include.is_empty() || flt.include.iter().any(is)) && !flt.exclude.iter().any(is);
+                                        cached = if ok { 2 } else { 1 };
+                                        if let Some(slot) = class_ok.get_mut(cid) {
+                                            *slot = cached;
+                                        }
+                                    }
+                                    entry_ok = cached == 2;
+                                }
+                                let want_nums = allow_houses && e.nnum > 0 && cc_ok.unwrap_or(true);
+                                if !entry_ok && !want_nums {
+                                    return;
+                                }
+                                let (mut m, mut hx, mut hy) = (search::metres(lon, lat, e.lon(), e.lat()), e.x, e.y);
+                                if e.kind == 1 {
+                                    s.geom(id, e.x, e.y, pts, |line| {
+                                        for seg in line.windows(2) {
+                                            let (d, sx, sy) = seg_dist(
+                                                seg[0].0 as f64 / UNIT,
+                                                seg[0].1 as f64 / UNIT,
+                                                seg[1].0 as f64 / UNIT,
+                                                seg[1].1 as f64 / UNIT,
+                                            );
+                                            if d < m {
+                                                (m, hx, hy) = (d, sx, sy);
+                                            }
+                                        }
+                                    });
+                                }
+                                if entry_ok && m <= max_d {
+                                    let rank = if e.kind == 1 { m + STREET_BIAS_M } else { m };
+                                    found.push((rank, m, Hit { shard: i as u16, ent: id, num: NONE, score: 0.0, x: hx, y: hy }));
+                                }
+                                // a street's houses lie around its line or point; keep up to `limit` (capped at 5)
+                                // nearest houses on the street so top-N reverse answers do not drop adjacent houses
+                                if want_nums && m < 3000.0 {
+                                    let keep = limit.clamp(1, 5);
+                                    let mut top = [(f64::INFINITY, 0u32, 0i32, 0i32); 5];
+                                    let mut ntop = 0usize;
+                                    s.nums(&e, |k, n| {
+                                        let d = search::metres(lon, lat, n.x as f64 / UNIT, n.y as f64 / UNIT);
+                                        if d <= max_d && (ntop < keep || d < top[ntop - 1].0) {
+                                            let mut pos = ntop.min(keep - 1);
+                                            if ntop < keep {
+                                                ntop += 1;
+                                            }
+                                            while pos > 0 && d < top[pos - 1].0 {
+                                                top[pos] = top[pos - 1];
+                                                pos -= 1;
+                                            }
+                                            top[pos] = (d, k, n.x, n.y);
+                                        }
+                                        true
+                                    });
+                                    for &(d, k, x, y) in &top[..ntop] {
+                                        found.push((d, d, Hit { shard: i as u16, ent: id, num: k, score: 0.0, x, y }));
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    // nothing in a farther ring can be nearer than what a full ring around the point has given
+                    let reach = (r as f64) * 700.0 * cos_lat;
+                    if found.iter().filter(|f| f.0 <= reach).count() >= limit {
+                        break;
                     }
                 }
-                // nothing in a farther ring can be nearer than what a full ring around the point has given
-                let reach = (r as f64) * 700.0 * cos_lat;
-                if found.iter().filter(|f| f.0 <= reach).count() >= limit {
-                    break;
-                }
             }
-        }
-        found.sort_by(|a, b| a.0.total_cmp(&b.0));
-        found
-            .into_iter()
-            .take(limit)
-            .map(|(_, m, mut h)| {
-                h.score = m as f32;
-                h
-            })
-            .collect()
+            found.sort_by(|a, b| a.0.total_cmp(&b.0));
+            found
+                .iter()
+                .take(limit)
+                .map(|&(_, m, mut h)| {
+                    h.score = m as f32;
+                    h
+                })
+                .collect()
+        })
     }
 
-    /// Photon's answer: a GeoJSON FeatureCollection with Photon's properties. Written straight into one string,
-    /// with the keys in the order the JSON tree of `photon_json_tree` gives them (sorted), so the bytes are the same.
+    /// Photon's answer: a GeoJSON FeatureCollection with Photon's properties. Written straight into one string
+    /// in fixed alphabetical key order (zero per-property heap allocations, byte-identical to `photon_json_tree`).
     pub fn photon_json(&self, hits: &[Hit], lang: &str) -> String {
         let mut out = String::with_capacity(256 + hits.len() * 400);
         out.push_str("{\"features\":[");
-        let mut buf = String::new();
-        // (key, value): a string, or written as it is (numbers, the extent)
-        let mut props: Vec<(&'static str, String, bool)> = Vec::with_capacity(16);
+        let mut buf = String::with_capacity(64);
         for (n, h) in hits.iter().enumerate() {
             let s = &self.shards[h.shard as usize];
             let e = s.ent(h.ent);
-            props.clear();
             let strs = s.strs();
-            let mut put = |props: &mut Vec<(&'static str, String, bool)>, k: &'static str, id: u32| {
-                if id != NONE {
-                    let v = strs.get(id, &mut buf);
-                    if !v.is_empty() {
-                        props.push((k, v.to_string(), true));
-                    }
-                }
-            };
             let name = match lang {
                 "en" if e.name_en != NONE => e.name_en,
                 "de" | "fr" | "it" => s.lang_name(h.ent, lang).unwrap_or(e.name),
                 _ => e.name,
             };
             let class = s.class(e.class);
-            if h.num != NONE {
-                props.push(("osm_key", "place".into(), true));
-                props.push(("osm_value", "house".into(), true));
-                props.push(("type", "house".into(), true));
-                put(&mut props, "street", name);
-                if let Some(n) = s.num(&e, h.num).map(|n| n.0).filter(|n| !n.is_empty()) {
-                    props.push(("housenumber", n, true));
-                }
-            } else {
-                put(&mut props, "osm_key", class.key);
-                put(&mut props, "osm_value", class.value);
-                let t = ATYPE[ent_atype(&e)];
-                props.push(("type", t.into(), true));
-                put(&mut props, "name", name);
-                put(&mut props, "street", e.street);
-                put(&mut props, "housenumber", e.hnr);
-            }
-            put(&mut props, "postcode", e.postcode);
-            if e.adm != NONE {
-                let a = s.adm(e.adm);
-                put(&mut props, "city", s.adm_lang(e.adm, 0, lang).unwrap_or(a.city));
-                put(&mut props, "district", s.adm_lang(e.adm, 1, lang).unwrap_or(a.district));
-                put(&mut props, "locality", s.adm_lang(e.adm, 4, lang).unwrap_or(a.locality));
-                put(&mut props, "county", s.adm_lang(e.adm, 2, lang).unwrap_or(a.county));
-                put(&mut props, "state", s.adm_lang(e.adm, 3, lang).unwrap_or(a.state));
-                if let Some(cc) = s.str(a.cc) {
-                    let names = s.meta.countries.get(&cc);
-                    if let Some(c) = names.and_then(|n| n.get(lang).or(n.get("name"))).filter(|c| !c.is_empty()) {
-                        props.push(("country", c.clone(), true));
-                    }
-                    if !cc.is_empty() {
-                        props.push(("countrycode", cc.to_uppercase(), true));
-                    }
-                }
-            }
-            if e.osm_id > 0 && h.num == NONE {
-                props.push(("osm_type", (e.osm_type as char).to_string(), true));
-                props.push(("osm_id", e.osm_id.to_string(), false));
-            }
-            if let (Some(x), true) = (e.ext, h.num == NONE) {
-                let mut v = String::from("[");
-                for (k, &c) in x.iter().enumerate() {
-                    if k > 0 {
-                        v.push(',');
-                    }
-                    push_f64(&mut v, c as f64 / UNIT);
-                }
-                v.push(']');
-                props.push(("extent", v, false));
-            }
-            // (a key put twice keeps its last value, as a map does)
-            props.sort_by(|a, b| a.0.cmp(b.0));
-            let mut i = 0;
-            while i + 1 < props.len() {
-                if props[i].0 == props[i + 1].0 {
-                    props.remove(i);
-                } else {
-                    i += 1;
-                }
-            }
+            let adm = (e.adm != NONE).then(|| s.adm(e.adm));
             if n > 0 {
                 out.push(',');
             }
@@ -881,19 +859,130 @@ impl World {
             out.push(',');
             push_f64(&mut out, h.y as f64 / UNIT);
             out.push_str("],\"type\":\"Point\"},\"properties\":{");
-            for (k, (key, v, quoted)) in props.iter().enumerate() {
-                if k > 0 {
+
+            let mut first = true;
+            let put_str = |out: &mut String, first: &mut bool, k: &str, v: &str| {
+                if v.is_empty() {
+                    return;
+                }
+                if !*first {
                     out.push(',');
                 }
+                *first = false;
                 out.push('"');
-                out.push_str(key);
+                out.push_str(k);
                 out.push_str("\":");
-                if *quoted {
-                    push_str_json(&mut out, v);
-                } else {
-                    out.push_str(v);
+                push_str_json(out, v);
+            };
+            let put_id = |out: &mut String, first: &mut bool, k: &str, id: u32, buf: &mut String| {
+                if id != NONE {
+                    put_str(out, first, k, strs.get(id, buf));
                 }
+            };
+
+            // 1. city
+            if let Some(ref a) = adm {
+                put_id(&mut out, &mut first, "city", s.adm_lang(e.adm, 0, lang).unwrap_or(a.city), &mut buf);
+                // 2. country & 3. countrycode
+                if a.cc != NONE {
+                    let cc = strs.get(a.cc, &mut buf);
+                    if !cc.is_empty() {
+                        if let Some(c) = s.meta.countries.get(cc).and_then(|n| n.get(lang).or(n.get("name"))).filter(|c| !c.is_empty()) {
+                            put_str(&mut out, &mut first, "country", c);
+                        }
+                        if cc.is_ascii() && cc.len() <= 16 {
+                            let mut up = [0u8; 16];
+                            for (dst, &src) in up.iter_mut().zip(cc.as_bytes()) {
+                                *dst = src.to_ascii_uppercase();
+                            }
+                            let up_s = std::str::from_utf8(&up[..cc.len()]).unwrap_or("");
+                            put_str(&mut out, &mut first, "countrycode", up_s);
+                        } else {
+                            let up = cc.to_uppercase();
+                            put_str(&mut out, &mut first, "countrycode", &up);
+                        }
+                    }
+                }
+                // 4. county
+                put_id(&mut out, &mut first, "county", s.adm_lang(e.adm, 2, lang).unwrap_or(a.county), &mut buf);
+                // 5. district
+                put_id(&mut out, &mut first, "district", s.adm_lang(e.adm, 1, lang).unwrap_or(a.district), &mut buf);
             }
+            // 6. extent
+            if let (Some(x), true) = (e.ext, h.num == NONE) {
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                out.push_str("\"extent\":[");
+                for (k, &c) in x.iter().enumerate() {
+                    if k > 0 {
+                        out.push(',');
+                    }
+                    push_f64(&mut out, c as f64 / UNIT);
+                }
+                out.push(']');
+            }
+            // 7. housenumber
+            if h.num != NONE {
+                if let Some((hn, _, _)) = s.num(&e, h.num) {
+                    put_str(&mut out, &mut first, "housenumber", &hn);
+                }
+            } else {
+                put_id(&mut out, &mut first, "housenumber", e.hnr, &mut buf);
+            }
+            // 8. locality
+            if let Some(ref a) = adm {
+                put_id(&mut out, &mut first, "locality", s.adm_lang(e.adm, 4, lang).unwrap_or(a.locality), &mut buf);
+            }
+            // 9. name
+            if h.num == NONE {
+                put_id(&mut out, &mut first, "name", name, &mut buf);
+            }
+            // 10. osm_id
+            if e.osm_id > 0 && h.num == NONE {
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                let _ = write!(&mut out, "\"osm_id\":{}", e.osm_id);
+            }
+            // 11. osm_key
+            if h.num != NONE {
+                put_str(&mut out, &mut first, "osm_key", "place");
+            } else {
+                put_id(&mut out, &mut first, "osm_key", class.key, &mut buf);
+            }
+            // 12. osm_type
+            if e.osm_id > 0 && h.num == NONE {
+                let mut ch = [0u8; 4];
+                put_str(&mut out, &mut first, "osm_type", (e.osm_type as char).encode_utf8(&mut ch));
+            }
+            // 13. osm_value
+            if h.num != NONE {
+                put_str(&mut out, &mut first, "osm_value", "house");
+            } else {
+                put_id(&mut out, &mut first, "osm_value", class.value, &mut buf);
+            }
+            // 14. postcode
+            put_id(&mut out, &mut first, "postcode", e.postcode, &mut buf);
+            // 15. state
+            if let Some(ref a) = adm {
+                put_id(&mut out, &mut first, "state", s.adm_lang(e.adm, 3, lang).unwrap_or(a.state), &mut buf);
+            }
+            // 16. street
+            if h.num != NONE {
+                put_id(&mut out, &mut first, "street", name, &mut buf);
+            } else {
+                put_id(&mut out, &mut first, "street", e.street, &mut buf);
+            }
+            // 17. type
+            if h.num != NONE {
+                put_str(&mut out, &mut first, "type", "house");
+            } else {
+                put_str(&mut out, &mut first, "type", ATYPE[ent_atype(&e)]);
+            }
+
             out.push_str("},\"type\":\"Feature\"}");
         }
         out.push_str("],\"type\":\"FeatureCollection\"}");
@@ -979,7 +1068,7 @@ fn push_str_json(out: &mut String, v: &str) {
 /// Photon's filters: `osm_tag` (`key`, `key:value`, `:value`, each with `!` to leave out) and `layer`, and the
 /// country of a structured search. An answer is kept when it has one of the tags asked for (if any), none of the
 /// tags left out, one of the layers asked for (if any), and the country.
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct Filter {
     pub include: Vec<(Option<String>, Option<String>)>,
     pub exclude: Vec<(Option<String>, Option<String>)>,
@@ -1048,24 +1137,54 @@ impl World {
         (s.str(class.key).unwrap_or_default(), s.str(class.value).unwrap_or_default(), t, cc)
     }
 
-    /// Whether an answer passes Photon's filters.
+    /// Whether an answer passes Photon's filters (zero heap allocations on the hot path).
     pub fn keeps(&self, f: &Filter, h: &Hit) -> bool {
         if f.is_empty() {
             return true;
         }
-        let (k, v, t, cc) = self.hit_tags(h);
-        let is = |p: &(Option<String>, Option<String>)| p.0.as_ref().is_none_or(|x| *x == k) && p.1.as_ref().is_none_or(|x| *x == v);
-        (f.include.is_empty() || f.include.iter().any(is))
-            && !f.exclude.iter().any(is)
-            && (f.layers.is_empty() || f.layers.iter().any(|l| l == t))
-            && f.country.as_ref().is_none_or(|c| c.eq_ignore_ascii_case(&cc))
+        let s = &self.shards[h.shard as usize];
+        let e = s.ent(h.ent);
+        let t = if h.num != NONE { "house" } else { ATYPE[ent_atype(&e)] };
+        if !f.layers.is_empty() && !f.layers.iter().any(|l| l == t) {
+            return false;
+        }
+        let strs = s.strs();
+        if let Some(want_cc) = f.country.as_deref() {
+            let mut ccbuf = String::new();
+            let cc = if e.adm != NONE {
+                let cid = s.adm(e.adm).cc;
+                if cid != NONE { strs.get(cid, &mut ccbuf) } else { "" }
+            } else {
+                s.meta.cc.as_str()
+            };
+            if !want_cc.eq_ignore_ascii_case(cc) {
+                return false;
+            }
+        }
+        if !f.include.is_empty() || !f.exclude.is_empty() {
+            let (mut kbuf, mut vbuf) = (String::new(), String::new());
+            let (k, v) = if h.num != NONE {
+                ("place", "house")
+            } else {
+                let class = s.class(e.class);
+                (
+                    if class.key != NONE { strs.get(class.key, &mut kbuf) } else { "" },
+                    if class.value != NONE { strs.get(class.value, &mut vbuf) } else { "" },
+                )
+            };
+            let is = |p: &(Option<String>, Option<String>)| p.0.as_deref().is_none_or(|x| x == k) && p.1.as_deref().is_none_or(|x| x == v);
+            if (!f.include.is_empty() && !f.include.iter().any(is)) || f.exclude.iter().any(is) {
+                return false;
+            }
+        }
+        true
     }
 }
 
 /// Photon `type` / layer index in `ATYPE` for an entry (`e.rank`'s low 4 bits store `atype`, while
 /// streets are always `"street"`). Older shards store `0` (`"house"`) on POI entries.
 #[inline]
-fn ent_atype(e: &crate::format::Ent<'_>) -> usize {
+pub(crate) fn ent_atype(e: &crate::format::Ent<'_>) -> usize {
     if e.kind == 1 {
         1
     } else {

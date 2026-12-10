@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.1.12 (2026-12-10)
+
+In-search filtering for `/api` and `/structured` (+79 % faster filtered forward search and no more post-filter truncation), zero-allocation `photon_json` and `keeps`, thread-local `/reverse` scratch (+10 % to +24 % faster `/reverse`), `bbox` whitespace/inversion validation, and street polylines for direct `--pbf` builds.
+
+### Fixes and performance
+- **In-search filtering for `/api` and `/structured`:** Added optional `Query::filter` and pushed `layer`, `osm_tag`, and `country` evaluation directly into `search::run` (using precomputed `allow_atype` flags and a reused per-class cache in `Scratch`) before candidate scoring and hit collection, plus deeper per-word posting walks on common filtered single-word queries. Fixes filtered forward queries like `q=Wien&osm_tag=amenity:cafe` returning `0` hits when the top unfiltered entries are other tags, and speeds up filtered `/api` requests by +79 %. Works immediately on existing `v3` shards without rebuilding.
+- **Zero-allocation `World::photon_json` and `World::keeps`:** Replaced the temporary `Vec<(&'static str, String, bool)>` + sort + dedup loop in `World::photon_json` with direct streaming output in fixed alphabetical key order (`city` through `type`), eliminating 12-16 heap allocations per returned feature while staying byte-identical to `photon_json_tree`. Rewrote `World::keeps` to inspect class/country strings via borrowed scratch buffers with zero heap allocations.
+- **Thread-local scratch in `World::reverse_filtered`:** Reused `HashSet`, `Vec`, per-class cache, and string buffers across requests via `REV_SCRATCH` (with zero-allocation `country` checks), lifting `/reverse` unfiltered throughput by +10 % and `/reverse?layer=street&limit=50` by +24 %.
+- **`bbox` parsing and validation:** Trimmed whitespace when parsing `bbox` coordinates in `src/serve.rs` (matching `bad_params`, so `bbox=16.36, 48.20, 16.38, 48.22` is no longer silently dropped to `None`) and rejected inverted boxes (`west > east` or `south > north`) with HTTP 400.
+- **Street polylines on `--pbf` builds:** `src/osm.rs` now populates `Place::lines` from each street way's sampled nodes (zero extra PBF reads or node memory), bringing direct `--pbf` shards to `/reverse` street-polyline parity with dump builds.
+
+### Before vs after (`v0.1.11` vs `v0.1.12`, release build)
+
+Measured on the same machine and existing `v3` shards (3 alternating A/B runs median, 8 server workers on CPUs 0-7, `--answer-cache-mb 0`, no shard rebuild):
+
+| Metric | `v0.1.11` | `v0.1.12` | Delta |
+| --- | ---: | ---: | ---: |
+| **`/api/?q=Wien&osm_tag=amenity:cafe&limit=10`** | 0 hits (`[]`) | **10 hits** (`Kaffee Alt Wien`, ...) | **Fixed** |
+| **`/api/?q=Hauptstrasse&bbox=16.36, 48.20, 16.38, 48.22`** | 5 Austria-wide hits (`bbox` dropped) | **1 hit** (`Wiedner Hauptstrasse`) | **Fixed** |
+| **Inverted `bbox` (`west > east`)** | HTTP 200 (`[]`) | **HTTP 400** | **Fixed** |
+| **`/api?q=Wien&layer=street&limit=10` throughput** | 5,246 req/s | **9,415 req/s** | **+79.48 %** |
+| **`/reverse?layer=street&limit=50` throughput** | 15,739 req/s | **19,565 req/s** | **+24.30 %** |
+| **`/reverse` unfiltered throughput** | 16,698 req/s | **18,387 req/s** | **+10.12 %** |
+| **`/reverse?osm_tag=amenity` throughput** | 22,244 req/s | **22,926 req/s** | **+3.07 %** |
+| **AT forward load (`at-drawn-7`, 16 clients)** | 24,448 req/s (p50 0.4 ms) | **24,862 req/s** (p50 0.4 ms) | **+1.69 %** |
+| **AT sealed accuracy** (`at-drawn-20261208`, 5,216 queries) | 4,952/5,216 (MRR 0.9582) | **4,952/5,216 (MRR 0.9582)** | 0 regressions |
+| **AT reverse accuracy** (`at-reverse-8`, 434 queries) | 329/434 (MRR 0.8218) | **329/434 (MRR 0.8218)** | 0 regressions |
+
 ## 0.1.11 (2026-12-10)
 
 Spatial candidate gathering for `bbox`-only forward searches and full-length street polyline coverage for `/reverse`. Thanks to @heldchen (Thomas, #23) and @devskale (#18, PR #22).

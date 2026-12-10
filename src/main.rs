@@ -424,6 +424,7 @@ fn main() {
                 bbox: None,
                 typos: true,
                 zoom: arg(&args, "--zoom").and_then(|v| v.parse().ok()),
+                filter: None,
             };
             let mut took = std::time::Duration::MAX;
             let mut hits = Vec::new();
@@ -477,6 +478,7 @@ fn main() {
                     bbox: None,
                     typos: true,
                     zoom: None,
+                    filter: None,
                 };
                 let first = w.search(&p).first().map(|h| line(&w, h)).unwrap_or_default();
                 let ok = text::fold(&first).contains(&text::fold(f[2]));

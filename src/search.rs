@@ -721,8 +721,123 @@ fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<H
                 }
             }
         }
+        if !full && words.len() >= MIN_WORDS_TO_LEAVE_OUT {
+            let partial = without_words(s, shard, p, &words, &nums, after_comma_mask, last_text, sc, memo);
+            if !partial.is_empty() {
+                return (partial, false, false);
+            }
+        }
         (hits, full, full && !p.typos && words.len() >= 2)
     })
+}
+
+// An address written out in full often holds words that no entry shares: a company's or a building's name before
+// it ("Kelso House, 11 Burnett Street"), a county or a region after it ("West Yorkshire", "Îledefrance"). When no
+// entry has every word, the entries with all but a few of them answer, each word left out costing
+// `LEFT_OUT_PENALTY`, so an answer with every word still comes first wherever one exists. At most half the words
+// are left out: a lone word of a foreign address ("Avinguda Picasso, Palma") names no address of this shard.
+const MIN_WORDS_TO_LEAVE_OUT: usize = 3;
+const MAX_LEFT_OUT: usize = 3;
+const MAX_LEFT_OUT_WORDS: usize = 16;
+const MAX_LEFT_OUT_RUNS: usize = 64;
+const LEFT_OUT_PENALTY: f32 = 0.4;
+
+/// Whether an entry lies where the postcodes of the query say: its postcode in the same area as one of them
+/// (the same first two digits, the same UK district). With words left out, the postcode is what still ties an
+/// answer to the address ("32 Euclid Avenue, Olean, 14760" names no Euclid Avenue of another country). True
+/// when the query holds no postcode.
+fn in_postcode_area(s: &Shard, h: &Hit, nums: &[(String, usize)]) -> bool {
+    let mut wanted = nums.iter().filter(|(q, d)| *d == 0 || (*d >= 4 && *d == q.len())).peekable();
+    if wanted.peek().is_none() {
+        return true;
+    }
+    let e = s.ent(h.ent);
+    if e.postcode == NONE {
+        return false;
+    }
+    let mut buf = String::new();
+    let pc = norm_num(s.strs().get(e.postcode, &mut buf));
+    fn area(c: &str, digits: usize) -> Option<&str> {
+        if digits == 0 {
+            c.len().checked_sub(3).and_then(|k| c.get(..k))
+        } else {
+            c.get(..2)
+        }
+    }
+    wanted.any(|(q, d)| area(q, *d).is_some_and(|a| area(&pc, *d) == Some(a)))
+}
+
+/// The best entries that have every word of the query but a few: the words that no entry has, and then the
+/// fewest others that let an entry have the rest (at most `MAX_LEFT_OUT` of them, in at most `MAX_LEFT_OUT_RUNS`
+/// searches). Empty when no such set of words has an entry.
+#[allow(clippy::too_many_arguments)]
+fn without_words(
+    s: &Shard,
+    shard: u16,
+    p: &Query,
+    words: &[&str],
+    nums: &[(String, usize)],
+    after_comma_mask: u32,
+    last_text: bool,
+    sc: &mut Scratch,
+    memo: Option<&Memo>,
+) -> Vec<Hit> {
+    let n = words.len();
+    if n > MAX_LEFT_OUT_WORDS {
+        return Vec::new();
+    }
+    let dict = s.dict();
+    let prefix_at = |i: usize| last_text && i == n - 1;
+    let (unknown, known): (Vec<usize>, Vec<usize>) = (0..n).partition(|&i| !word_in_dict(dict, words[i], prefix_at(i)));
+    let mut runs = 0;
+    for extra in 0..=MAX_LEFT_OUT {
+        let out = unknown.len() + extra;
+        if out == 0 || 2 * out > n || extra > known.len() {
+            continue;
+        }
+        let mut found: Vec<Hit> = Vec::new();
+        // each set of `extra` known words, the first ones first: a name before the address is the likeliest
+        let mut pick: Vec<usize> = (0..extra).collect();
+        loop {
+            if runs == MAX_LEFT_OUT_RUNS {
+                return found;
+            }
+            runs += 1;
+            let left_out = |i: usize| unknown.contains(&i) || pick.iter().any(|&k| known[k] == i);
+            let mut kept: Vec<&str> = Vec::with_capacity(n - out);
+            let mut mask = 0u32;
+            for (i, w) in words.iter().enumerate().filter(|(i, _)| !left_out(*i)) {
+                if i < 32 && after_comma_mask & (1 << i) != 0 && kept.len() < 32 {
+                    mask |= 1 << kept.len();
+                }
+                kept.push(w);
+            }
+            let (hits, full) = run(s, shard, p, &kept, nums, mask, last_text && !left_out(n - 1), false, true, sc, memo);
+            if full && !hits.is_empty() {
+                let penalised = hits.into_iter().filter(|h| in_postcode_area(s, h, nums)).map(|mut h| {
+                    h.score -= LEFT_OUT_PENALTY * out as f32;
+                    h
+                });
+                merge_split_hits(&mut found, penalised.collect(), p.limit);
+            }
+            // the next set of `extra` known words, in lexicographic order
+            let mut i = extra;
+            while i > 0 && pick[i - 1] == known.len() - extra + i - 1 {
+                i -= 1;
+            }
+            if i == 0 {
+                break;
+            }
+            pick[i - 1] += 1;
+            for j in i..extra {
+                pick[j] = pick[j - 1] + 1;
+            }
+        }
+        if !found.is_empty() {
+            return found;
+        }
+    }
+    Vec::new()
 }
 
 #[allow(clippy::too_many_arguments)]

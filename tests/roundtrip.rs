@@ -69,6 +69,20 @@ fn finds_places_streets_and_house_numbers() {
 }
 
 #[test]
+fn an_address_written_out_in_full_leaves_out_the_words_no_entry_has() {
+    let w = world("left-out");
+    // a company's name before the address, a region after it, and both
+    assert_eq!(first(&w, "Kelso Holding, Mariahilfer Straße 120, Wien", WIEN), "Mariahilfer Straße 120 Wien");
+    assert_eq!(first(&w, "Mariahilfer Straße 120, Wien, Ostregion", WIEN), "Mariahilfer Straße 120 Wien");
+    assert_eq!(first(&w, "Kelso Holding, Mariahilfer Straße 120, Wien, Ostregion", WIEN), "Mariahilfer Straße 120 Wien");
+    // with words left out, the postcode must agree: 1060 is the street's, 9999 is another area's
+    assert_eq!(first(&w, "Kelso Holding, Mariahilfer Straße 120, 1060 Wien", WIEN), "Mariahilfer Straße 120 Wien");
+    assert_ne!(first(&w, "Kelso Holding, Mariahilfer Straße 120, 9999 Wien", WIEN), "Mariahilfer Straße 120 Wien");
+    // an answer with every word still comes first
+    assert_eq!(first(&w, "Apotheke Thaliastraße 3", WIEN), "Apotheke zum Löwen Thaliastraße 3 Wien");
+}
+
+#[test]
 fn a_house_is_found_by_the_part_of_the_town_it_lies_in() {
     // the street's entry names Ottakring; this house names Neulerchenfeld
     let w = world("parts");

@@ -744,11 +744,14 @@ const MIN_WORDS_TO_LEAVE_OUT: usize = 3;
 const MAX_LEFT_OUT: usize = 3;
 const MAX_LEFT_OUT_WORDS: usize = 16;
 const MAX_LEFT_OUT_RUNS: usize = 32;
+// (the candidates that the searches of one fallback score together: an address of rare words scores a few hundred
+// a search and never reaches it, a query of common words stops after a few searches)
+const MAX_LEFT_OUT_CANDIDATES: usize = 4 * MAX_CANDIDATES;
 const LEFT_OUT_PENALTY: f32 = 0.4;
 
 /// The best entries that have every word of the query but a few: the words that no entry has, and then the
 /// fewest others that let an entry have the rest (at most `MAX_LEFT_OUT` of them, in at most `MAX_LEFT_OUT_RUNS`
-/// searches). Empty when no such set of words has an entry.
+/// searches, scoring at most `MAX_LEFT_OUT_CANDIDATES` candidates). Empty when no such set of words has an entry.
 #[allow(clippy::too_many_arguments)]
 fn without_words(
     s: &Shard,
@@ -768,7 +771,7 @@ fn without_words(
     let dict = s.dict();
     let prefix_at = |i: usize| last_text && i == n - 1;
     let (unknown, known): (Vec<usize>, Vec<usize>) = (0..n).partition(|&i| !word_in_dict(dict, words[i], prefix_at(i)));
-    let mut runs = 0;
+    let (mut runs, mut scored) = (0, 0);
     for extra in 0..=MAX_LEFT_OUT {
         let out = unknown.len() + extra;
         if out == 0 || 2 * out > n || extra > known.len() {
@@ -778,7 +781,7 @@ fn without_words(
         // each set of `extra` known words, the first ones first: a name before the address is the likeliest
         let mut pick: Vec<usize> = (0..extra).collect();
         loop {
-            if runs == MAX_LEFT_OUT_RUNS {
+            if runs == MAX_LEFT_OUT_RUNS || scored >= MAX_LEFT_OUT_CANDIDATES {
                 return found;
             }
             runs += 1;
@@ -793,6 +796,7 @@ fn without_words(
             }
             let spare = n / 2 - out;
             let (hits, _) = run(s, shard, p, &kept, nums, mask, last_text && !left_out(n - 1), false, true, Some(spare), sc, memo);
+            scored += sc.cands.len();
             if !hits.is_empty() {
                 let penalised = hits.into_iter().map(|mut h| {
                     h.score -= LEFT_OUT_PENALTY * out as f32;
